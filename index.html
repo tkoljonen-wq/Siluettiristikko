@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="UTF-8">
+<title>Siluettiristikon ratkaisija</title>
+<style>
+  :root {
+    --bg: #f5f3ee;
+    --fg: #222;
+    --accent: #2a5d8f;
+    --line: #b9b2a4;
+  }
+  body {
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    margin: 24px;
+  }
+  h1 { font-size: 22px; margin: 0 0 12px 0; color: var(--accent); }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 10px 0;
+  }
+  .controls label { font-size: 14px; }
+  input[type=number] { width: 60px; padding: 3px; font-size: 14px; }
+  button {
+    padding: 6px 14px;
+    font-size: 14px;
+    cursor: pointer;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+  }
+  button.secondary { background: #6b7a88; }
+  button.danger { background: #a33; }
+  button:disabled { background: #9aa7b3; cursor: default; }
+  .hint { font-size: 13px; color: #555; max-width: 760px; }
+  #gridWrap { overflow: auto; max-width: 100%; max-height: 70vh; margin: 12px 0; }
+  table.clues { border-collapse: collapse; }
+  table.clues td { padding: 0; }
+  td.corner { background: transparent; }
+  td.colClue { vertical-align: bottom; }
+  td.colClue textarea {
+    width: 30px;
+    height: 96px;
+    resize: none;
+    font-size: 12px;
+    font-family: Consolas, monospace;
+    text-align: center;
+    padding: 1px;
+    box-sizing: border-box;
+    border: 1px solid var(--line);
+    overflow: auto;
+    line-height: 1.4;
+  }
+  td.rowClue input {
+    width: 130px;
+    font-size: 13px;
+    font-family: Consolas, monospace;
+    text-align: right;
+    padding: 2px 4px;
+    box-sizing: border-box;
+    border: 1px solid var(--line);
+  }
+  td.cell {
+    width: 30px;
+    min-width: 30px;
+    height: 22px;
+    background: #fff;
+    border: 1px solid #ddd6c8;
+  }
+  td.b5l { border-left: 2px solid #8a8273; }
+  td.b5t { border-top: 2px solid #8a8273; }
+  td.bRr { border-right: 2px solid #8a8273; }
+  td.bRb { border-bottom: 2px solid #8a8273; }
+  #timer { font-size: 16px; font-weight: 600; min-width: 130px; }
+  #status { margin: 10px 0; font-size: 14px; max-width: 800px; }
+  #status .msg { padding: 8px 12px; border-radius: 4px; margin: 4px 0; }
+  #status .ok   { background: #ddeedd; border: 1px solid #7a7; }
+  #status .err  { background: #f4dddd; border: 1px solid #c88; }
+  #status .warn { background: #f7eecf; border: 1px solid #cb6; }
+  #status .info { background: #dde8f4; border: 1px solid #8ab; }
+  #results { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 12px; }
+  .solBox { background: #fff; border: 1px solid var(--line); padding: 10px; border-radius: 4px; }
+  .solBox .caption { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  .solBox canvas { display: block; }
+  .solBox button { margin-top: 8px; }
+</style>
+</head>
+<body>
+
+<h1>Siluettiristikon ratkaisija</h1>
+
+<div class="controls">
+  <label>Vaakarivit: <input type="number" id="rowsInput" min="1" max="80" value="15"></label>
+  <label>Pystyrivit (sarakkeet): <input type="number" id="colsInput" min="1" max="80" value="15"></label>
+  <button id="buildBtn">Luo ruudukko</button>
+  <button id="clearBtn" class="secondary">Tyhjennä vihjeet</button>
+</div>
+
+<p class="hint">
+  Kirjoita vaakarivien vihjeet rivin vasemmalla puolella olevaan kenttään välilyönnein eroteltuina
+  (esim. <b>2&nbsp;5&nbsp;1</b>). Kirjoita pystyrivien vihjeet sarakkeen yläpuolella olevaan kenttään,
+  yksi numero riviä kohden, ylin numero ensin. Tyhjä kenttä (tai 0) tarkoittaa kokonaan tyhjää riviä tai
+  saraketta. Syötteet tallentuvat selaimeen automaattisesti.
+</p>
+
+<div id="gridWrap"></div>
+
+<div class="controls">
+  <button id="solveBtn">Ratkaise</button>
+  <button id="cancelBtn" class="danger" disabled>Keskeytä laskenta</button>
+  <span id="timer"></span>
+</div>
+
+<div id="status"></div>
+<div id="results"></div>
+
+<!-- ====================== RATKAISIJA (Web Worker) ====================== -->
+<script id="workerCode" type="text/js-worker">
+'use strict';
+const UNK = -1, WH = 0, BL = 1;
+const STOP = {};
+let R, C, rowClues, colClues, nodes, lastPost, solutions;
+
+/*
+ * Rivinratkaisija: annettuna rivin nykyinen tila (UNK/WH/BL) ja vihjeet,
+ * palauttaa jokaiselle ruudulle arvon joka sillä on KAIKISSA vihjeen
+ * sallimissa asetteluissa (tai UNK jos molemmat mahdollisia).
+ * Palauttaa null jos rivillä ei ole yhtään sallittua asettelua (ristiriita).
+ *
+ * Toteutus: saavutettavuus-DP eteen (F) ja taakse (B) tilojen
+ * (ruutuindeksi i, käytettyjen vihjeiden määrä j) yli.
+ */
+function lineSolve(cells, clues) {
+  const n = cells.length, k = clues.length;
+
+  const F = [];
+  for (let i = 0; i <= n; i++) F.push(new Uint8Array(k + 1));
+  F[0][0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      if (!F[i][j]) continue;
+      if (i < n && cells[i] !== BL) F[i + 1][j] = 1;
+      if (j < k) {
+        const e = i + clues[j];
+        if (e <= n) {
+          let ok = true;
+          for (let t = i; t < e; t++) if (cells[t] === WH) { ok = false; break; }
+          if (ok) {
+            if (e === n) F[e][j + 1] = 1;
+            else if (cells[e] !== BL) F[e + 1][j + 1] = 1;
+          }
+        }
+      }
+    }
+  }
+  if (!F[n][k]) return null;
+
+  const B = [];
+  for (let i = 0; i <= n; i++) B.push(new Uint8Array(k + 1));
+  B[n][k] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = k; j >= 0; j--) {
+      if (cells[i] !== BL && B[i + 1][j]) B[i][j] = 1;
+      if (j < k) {
+        const e = i + clues[j];
+        if (e <= n) {
+          let ok = true;
+          for (let t = i; t < e; t++) if (cells[t] === WH) { ok = false; break; }
+          if (ok) {
+            if (e === n) { if (B[e][j + 1]) B[i][j] = 1; }
+            else if (cells[e] !== BL && B[e + 1][j + 1]) B[i][j] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  const canB = new Uint8Array(n), canW = new Uint8Array(n);
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      if (!F[i][j]) continue;
+      if (i < n && cells[i] !== BL && B[i + 1][j]) canW[i] = 1;
+      if (j < k) {
+        const e = i + clues[j];
+        if (e <= n) {
+          let ok = true;
+          for (let t = i; t < e; t++) if (cells[t] === WH) { ok = false; break; }
+          if (ok) {
+            let reach = false;
+            if (e === n) reach = !!B[e][j + 1];
+            else if (cells[e] !== BL) reach = !!B[e + 1][j + 1];
+            if (reach) {
+              for (let t = i; t < e; t++) canB[t] = 1;
+              if (e < n) canW[e] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const out = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (canB[i] && canW[i]) out[i] = UNK;
+    else if (canB[i]) out[i] = BL;
+    else if (canW[i]) out[i] = WH;
+    else return null;
+  }
+  return out;
+}
+
+/* Looginen päättely: toista rivien ja sarakkeiden rivinratkaisua kunnes
+ * mikään ei muutu. Palauttaa false jos syntyy ristiriita. */
+function propagate(grid, dR, dC) {
+  for (;;) {
+    let any = false;
+    for (let r = 0; r < R; r++) {
+      if (!dR[r]) continue;
+      dR[r] = 0;
+      const cells = new Int8Array(C);
+      for (let c = 0; c < C; c++) cells[c] = grid[r * C + c];
+      const res = lineSolve(cells, rowClues[r]);
+      if (!res) return false;
+      for (let c = 0; c < C; c++) {
+        if (res[c] !== UNK && grid[r * C + c] === UNK) {
+          grid[r * C + c] = res[c];
+          dC[c] = 1;
+          any = true;
+        }
+      }
+    }
+    for (let c = 0; c < C; c++) {
+      if (!dC[c]) continue;
+      dC[c] = 0;
+      const cells = new Int8Array(R);
+      for (let r = 0; r < R; r++) cells[r] = grid[r * C + c];
+      const res = lineSolve(cells, colClues[c]);
+      if (!res) return false;
+      for (let r = 0; r < R; r++) {
+        if (res[r] !== UNK && grid[r * C + c] === UNK) {
+          grid[r * C + c] = res[r];
+          dR[r] = 1;
+          any = true;
+        }
+      }
+    }
+    if (!any) return true;
+  }
+}
+
+/* Haarautuva haku: päättele ensin kaikki pakotetut ruudut, ja jos ruudukko
+ * jää kesken, kokeile tuntematonta ruutua mustana ja valkoisena.
+ * Kerää enintään 2 ratkaisua (yksikäsitteisyyden toteamiseksi). */
+function search(grid, dR, dC) {
+  nodes++;
+  const now = Date.now();
+  if (now - lastPost > 250) {
+    lastPost = now;
+    postMessage({ type: 'progress', nodes: nodes });
+  }
+  if (!propagate(grid, dR, dC)) return;
+
+  // Valitse haarautumisruutu: rivi jolla on vähiten tuntemattomia ruutuja.
+  let bestR = -1, bestU = Infinity;
+  for (let r = 0; r < R; r++) {
+    let u = 0;
+    for (let c = 0; c < C; c++) if (grid[r * C + c] === UNK) u++;
+    if (u > 0 && u < bestU) { bestU = u; bestR = r; }
+  }
+  if (bestR < 0) {
+    solutions.push(grid.slice());
+    if (solutions.length >= 2) throw STOP;
+    return;
+  }
+  let bestC = -1;
+  for (let c = 0; c < C; c++) if (grid[bestR * C + c] === UNK) { bestC = c; break; }
+
+  const vals = [BL, WH];
+  for (let v = 0; v < 2; v++) {
+    const g = grid.slice();
+    g[bestR * C + bestC] = vals[v];
+    const dr = new Uint8Array(R); dr[bestR] = 1;
+    const dc = new Uint8Array(C); dc[bestC] = 1;
+    search(g, dr, dc);
+  }
+}
+
+/* Riippumaton tarkastus: laske valmiin ruudukon mustien jaksot ja vertaa vihjeisiin. */
+function lineRuns(cells) {
+  const runs = [];
+  let run = 0;
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i] === BL) run++;
+    else if (run) { runs.push(run); run = 0; }
+  }
+  if (run) runs.push(run);
+  return runs;
+}
+function sameArr(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function verify(grid) {
+  for (let r = 0; r < R; r++) {
+    const cells = [];
+    for (let c = 0; c < C; c++) cells.push(grid[r * C + c]);
+    if (!sameArr(lineRuns(cells), rowClues[r])) return false;
+  }
+  for (let c = 0; c < C; c++) {
+    const cells = [];
+    for (let r = 0; r < R; r++) cells.push(grid[r * C + c]);
+    if (!sameArr(lineRuns(cells), colClues[c])) return false;
+  }
+  return true;
+}
+
+self.onmessage = function (e) {
+  const m = e.data;
+  R = m.rows; C = m.cols;
+  rowClues = m.rowClues; colClues = m.colClues;
+  nodes = 0; lastPost = Date.now(); solutions = [];
+
+  const grid = new Int8Array(R * C).fill(UNK);
+  const dR = new Uint8Array(R).fill(1);
+  const dC = new Uint8Array(C).fill(1);
+
+  let status;
+  try {
+    search(grid, dR, dC);
+    status = solutions.length === 0 ? 'none' : 'unique';
+  } catch (err) {
+    if (err === STOP) status = 'multiple';
+    else throw err;
+  }
+  const verified = solutions.every(verify);
+  postMessage({
+    type: 'done',
+    status: status,
+    nodes: nodes,
+    verified: verified,
+    sols: solutions.map(function (s) { return Array.from(s); })
+  });
+};
+</script>
+
+<!-- ====================== KÄYTTÖLIITTYMÄ ====================== -->
+<script>
+'use strict';
+(function () {
+  const UNK = -1, WH = 0, BL = 1;
+  const STORAGE_KEY = 'siluettiristikko-data';
+
+  const rowsInput = document.getElementById('rowsInput');
+  const colsInput = document.getElementById('colsInput');
+  const buildBtn = document.getElementById('buildBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const solveBtn = document.getElementById('solveBtn');
+  const cancelBtn = document.getElementById('cancelBtn');
+  const gridWrap = document.getElementById('gridWrap');
+  const timerEl = document.getElementById('timer');
+  const statusEl = document.getElementById('status');
+  const resultsEl = document.getElementById('results');
+
+  let R = 15, C = 15;
+  let worker = null;
+  let workerUrl = null;
+  let timerInterval = null;
+  let startTime = 0;
+  let lastNodes = 0;
+
+  /* ---------- ruudukon rakentaminen ---------- */
+
+  function currentValues() {
+    const rows = [], cols = [];
+    for (let r = 0; ; r++) {
+      const el = document.getElementById('rc-' + r);
+      if (!el) break;
+      rows.push(el.value);
+    }
+    for (let c = 0; ; c++) {
+      const el = document.getElementById('cc-' + c);
+      if (!el) break;
+      cols.push(el.value);
+    }
+    return { rows: rows, cols: cols };
+  }
+
+  function buildGrid(keepValues) {
+    const old = keepValues ? currentValues() : { rows: [], cols: [] };
+    R = Math.max(1, Math.min(80, parseInt(rowsInput.value, 10) || 15));
+    C = Math.max(1, Math.min(80, parseInt(colsInput.value, 10) || 15));
+    rowsInput.value = R;
+    colsInput.value = C;
+
+    const tbl = document.createElement('table');
+    tbl.className = 'clues';
+
+    const trTop = document.createElement('tr');
+    const corner = document.createElement('td');
+    corner.className = 'corner';
+    trTop.appendChild(corner);
+    for (let c = 0; c < C; c++) {
+      const td = document.createElement('td');
+      td.className = 'colClue';
+      const ta = document.createElement('textarea');
+      ta.id = 'cc-' + c;
+      ta.title = 'Pystyrivin ' + (c + 1) + ' vihjeet, ylin ensin';
+      ta.spellcheck = false;
+      if (old.cols[c]) ta.value = old.cols[c];
+      td.appendChild(ta);
+      trTop.appendChild(td);
+    }
+    tbl.appendChild(trTop);
+
+    for (let r = 0; r < R; r++) {
+      const tr = document.createElement('tr');
+      const tdc = document.createElement('td');
+      tdc.className = 'rowClue';
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.id = 'rc-' + r;
+      inp.title = 'Vaakarivin ' + (r + 1) + ' vihjeet';
+      inp.spellcheck = false;
+      if (old.rows[r]) inp.value = old.rows[r];
+      tdc.appendChild(inp);
+      tr.appendChild(tdc);
+      for (let c = 0; c < C; c++) {
+        const td = document.createElement('td');
+        td.className = 'cell';
+        if (c % 5 === 0) td.classList.add('b5l');
+        if (r % 5 === 0) td.classList.add('b5t');
+        if (c === C - 1) td.classList.add('bRr');
+        if (r === R - 1) td.classList.add('bRb');
+        td.id = 'cell-' + r + '-' + c;
+        tr.appendChild(td);
+      }
+      tbl.appendChild(tr);
+    }
+
+    gridWrap.innerHTML = '';
+    gridWrap.appendChild(tbl);
+  }
+
+  /* ---------- tallennus selaimeen ---------- */
+
+  let saveTimeout = null;
+  function scheduleSave() {
+    clearTimeout(saveTimeout);
+    saveTimeout = setTimeout(saveState, 400);
+  }
+  function saveState() {
+    try {
+      const v = currentValues();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ R: R, C: C, rows: v.rows, cols: v.cols }));
+    } catch (e) { /* tallennus ei ole kriittinen */ }
+  }
+  function restoreState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return false;
+      const d = JSON.parse(raw);
+      if (!d || !d.R || !d.C) return false;
+      rowsInput.value = d.R;
+      colsInput.value = d.C;
+      buildGrid(false);
+      for (let r = 0; r < R; r++) {
+        const el = document.getElementById('rc-' + r);
+        if (el && d.rows[r]) el.value = d.rows[r];
+      }
+      for (let c = 0; c < C; c++) {
+        const el = document.getElementById('cc-' + c);
+        if (el && d.cols[c]) el.value = d.cols[c];
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /* ---------- vihjeiden jäsennys ja tarkistus ---------- */
+
+  function parseClue(str) {
+    const tokens = (str || '').trim().split(/[\s,;]+/).filter(function (t) { return t.length > 0; });
+    const nums = [];
+    for (let i = 0; i < tokens.length; i++) {
+      if (!/^\d+$/.test(tokens[i])) return null;
+      const n = parseInt(tokens[i], 10);
+      if (n > 0) nums.push(n);
+    }
+    return nums;
+  }
+
+  function collectClues() {
+    const errors = [];
+    const rowClues = [], colClues = [];
+    for (let r = 0; r < R; r++) {
+      const raw = document.getElementById('rc-' + r).value;
+      const clue = parseClue(raw);
+      if (clue === null) {
+        errors.push('Vaakarivin ' + (r + 1) + ' vihje on virheellinen: ”' + raw + '”. Käytä vain numeroita ja välilyöntejä.');
+        rowClues.push([]);
+        continue;
+      }
+      const sum = clue.reduce(function (a, b) { return a + b; }, 0);
+      if (clue.length > 0 && sum + clue.length - 1 > C) {
+        errors.push('Vaakarivin ' + (r + 1) + ' vihjeet (' + clue.join(' ') + ') eivät mahdu riville: tarvitaan vähintään ' + (sum + clue.length - 1) + ' ruutua, rivillä on ' + C + '.');
+      }
+      rowClues.push(clue);
+    }
+    for (let c = 0; c < C; c++) {
+      const raw = document.getElementById('cc-' + c).value;
+      const clue = parseClue(raw);
+      if (clue === null) {
+        errors.push('Pystyrivin ' + (c + 1) + ' vihje on virheellinen: ”' + raw + '”. Käytä vain numeroita.');
+        colClues.push([]);
+        continue;
+      }
+      const sum = clue.reduce(function (a, b) { return a + b; }, 0);
+      if (clue.length > 0 && sum + clue.length - 1 > R) {
+        errors.push('Pystyrivin ' + (c + 1) + ' vihjeet (' + clue.join(' ') + ') eivät mahdu sarakkeeseen: tarvitaan vähintään ' + (sum + clue.length - 1) + ' ruutua, sarakkeessa on ' + R + '.');
+      }
+      colClues.push(clue);
+    }
+    if (errors.length === 0) {
+      const rowSum = rowClues.reduce(function (a, c) { return a + c.reduce(function (x, y) { return x + y; }, 0); }, 0);
+      const colSum = colClues.reduce(function (a, c) { return a + c.reduce(function (x, y) { return x + y; }, 0); }, 0);
+      if (rowSum !== colSum) {
+        errors.push('Vaakavihjeiden mustien ruutujen summa (' + rowSum + ') ei täsmää pystyvihjeiden summaan (' + colSum + '). Ristikko ei voi ratketa – tarkista syöttö.');
+      }
+    }
+    return { rowClues: rowClues, colClues: colClues, errors: errors };
+  }
+
+  /* ---------- tilailmoitukset ja ajastin ---------- */
+
+  function setStatus(html, cls) {
+    statusEl.innerHTML = '<div class="msg ' + cls + '">' + html + '</div>';
+  }
+  function addStatus(html, cls) {
+    statusEl.innerHTML += '<div class="msg ' + cls + '">' + html + '</div>';
+  }
+
+  function fmtMs(ms) {
+    if (ms < 60000) return (ms / 1000).toFixed(1).replace('.', ',') + ' s';
+    const totS = Math.floor(ms / 1000);
+    const h = Math.floor(totS / 3600);
+    const m = Math.floor((totS % 3600) / 60);
+    const s = totS % 60;
+    let out = '';
+    if (h > 0) out += h + ' h ';
+    out += m + ' min ' + s + ' s';
+    return out;
+  }
+
+  function startTimer() {
+    startTime = performance.now();
+    timerEl.textContent = 'Aika: 0,0 s';
+    timerInterval = setInterval(function () {
+      timerEl.textContent = 'Aika: ' + fmtMs(performance.now() - startTime);
+    }, 100);
+  }
+  function stopTimer() {
+    clearInterval(timerInterval);
+    timerInterval = null;
+    const total = performance.now() - startTime;
+    timerEl.textContent = 'Kokonaisaika: ' + fmtMs(total);
+    return total;
+  }
+
+  /* ---------- ratkaisun piirto kuvaksi ---------- */
+
+  function drawSolution(sol, rowClues, colClues) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const cell = Math.max(12, Math.min(26, Math.floor(680 / Math.max(R, C))));
+    const fontPx = Math.max(9, Math.min(12, cell - 4));
+    ctx.font = fontPx + 'px sans-serif';
+
+    let left = 20;
+    for (let r = 0; r < R; r++) {
+      const txt = rowClues[r].length ? rowClues[r].join(' ') : '0';
+      left = Math.max(left, ctx.measureText(txt).width + 12);
+    }
+    const lineH = fontPx + 3;
+    let maxColK = 1;
+    for (let c = 0; c < C; c++) maxColK = Math.max(maxColK, colClues[c].length || 1);
+    const top = maxColK * lineH + 8;
+
+    canvas.width = Math.ceil(left + C * cell + 2);
+    canvas.height = Math.ceil(top + R * cell + 2);
+
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.font = fontPx + 'px sans-serif';
+
+    // mustat ruudut
+    ctx.fillStyle = '#111';
+    for (let r = 0; r < R; r++) {
+      for (let c = 0; c < C; c++) {
+        if (sol[r * C + c] === BL) {
+          ctx.fillRect(left + c * cell, top + r * cell, cell, cell);
+        }
+      }
+    }
+
+    // ohuet ruudukkoviivat
+    ctx.strokeStyle = '#aaa';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let c = 0; c <= C; c++) {
+      const x = Math.round(left + c * cell) + 0.5;
+      ctx.moveTo(x, top); ctx.lineTo(x, top + R * cell);
+    }
+    for (let r = 0; r <= R; r++) {
+      const y = Math.round(top + r * cell) + 0.5;
+      ctx.moveTo(left, y); ctx.lineTo(left + C * cell, y);
+    }
+    ctx.stroke();
+
+    // paksut viivat 5 ruudun välein ja reunat
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let c = 0; c <= C; c += 5) {
+      const x = Math.round(left + c * cell);
+      ctx.moveTo(x, top); ctx.lineTo(x, top + R * cell);
+    }
+    {
+      const x = Math.round(left + C * cell);
+      ctx.moveTo(x, top); ctx.lineTo(x, top + R * cell);
+    }
+    for (let r = 0; r <= R; r += 5) {
+      const y = Math.round(top + r * cell);
+      ctx.moveTo(left, y); ctx.lineTo(left + C * cell, y);
+    }
+    {
+      const y = Math.round(top + R * cell);
+      ctx.moveTo(left, y); ctx.lineTo(left + C * cell, y);
+    }
+    ctx.stroke();
+
+    // vihjenumerot
+    ctx.fillStyle = '#333';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let r = 0; r < R; r++) {
+      const txt = rowClues[r].length ? rowClues[r].join(' ') : '0';
+      ctx.fillText(txt, left - 5, top + r * cell + cell / 2);
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    for (let c = 0; c < C; c++) {
+      const clue = colClues[c].length ? colClues[c] : [0];
+      for (let j = 0; j < clue.length; j++) {
+        const y = top - 5 - (clue.length - 1 - j) * lineH;
+        ctx.fillText(String(clue[j]), left + c * cell + cell / 2, y);
+      }
+    }
+    return canvas;
+  }
+
+  function showSolutions(sols, rowClues, colClues, multiple) {
+    resultsEl.innerHTML = '';
+    sols.forEach(function (sol, idx) {
+      const box = document.createElement('div');
+      box.className = 'solBox';
+      const cap = document.createElement('div');
+      cap.className = 'caption';
+      cap.textContent = multiple ? ('Ratkaisu ' + (idx + 1) + ' / ' + sols.length) : 'Ratkaisu';
+      box.appendChild(cap);
+      const canvas = drawSolution(sol, rowClues, colClues);
+      box.appendChild(canvas);
+      const btn = document.createElement('button');
+      btn.textContent = 'Tallenna kuva (PNG)';
+      btn.addEventListener('click', function () {
+        const a = document.createElement('a');
+        a.href = canvas.toDataURL('image/png');
+        a.download = multiple ? ('siluettiristikko-ratkaisu-' + (idx + 1) + '.png') : 'siluettiristikko-ratkaisu.png';
+        a.click();
+      });
+      box.appendChild(btn);
+      resultsEl.appendChild(box);
+    });
+  }
+
+  /* ---------- ratkaisun käynnistys ---------- */
+
+  function setRunning(running) {
+    solveBtn.disabled = running;
+    cancelBtn.disabled = !running;
+    buildBtn.disabled = running;
+    clearBtn.disabled = running;
+  }
+
+  function getWorkerUrl() {
+    if (!workerUrl) {
+      const code = document.getElementById('workerCode').textContent;
+      workerUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    }
+    return workerUrl;
+  }
+
+  function solve() {
+    const col = collectClues();
+    if (col.errors.length > 0) {
+      statusEl.innerHTML = '';
+      col.errors.slice(0, 10).forEach(function (e) { addStatus(e, 'err'); });
+      if (col.errors.length > 10) addStatus('… ja ' + (col.errors.length - 10) + ' muuta virhettä.', 'err');
+      return;
+    }
+    saveState();
+    resultsEl.innerHTML = '';
+    lastNodes = 0;
+    setStatus('Ratkaistaan…', 'info');
+    setRunning(true);
+    startTimer();
+
+    worker = new Worker(getWorkerUrl());
+    worker.onmessage = function (e) {
+      const m = e.data;
+      if (m.type === 'progress') {
+        lastNodes = m.nodes;
+        setStatus('Ratkaistaan… Tutkittuja hakuhaaroja: ' + m.nodes.toLocaleString('fi-FI'), 'info');
+        return;
+      }
+      if (m.type === 'done') {
+        const total = stopTimer();
+        setRunning(false);
+        worker.terminate();
+        worker = null;
+
+        const timeTxt = ' Kokonaisaika: ' + fmtMs(total) + '. Tutkittuja hakuhaaroja: ' + m.nodes.toLocaleString('fi-FI') + '.';
+        if (m.status === 'none') {
+          setStatus('<b>Ristikolla ei ole ratkaisua.</b> Vihjeissä on ristiriita – tarkista syöttö.' + timeTxt, 'err');
+        } else if (!m.verified) {
+          setStatus('<b>Sisäinen virhe:</b> löydetty ratkaisu ei läpäissyt riippumatonta tarkastusta. Ratkaisuun ei voi luottaa.' + timeTxt, 'err');
+          showSolutions(m.sols, col.rowClues, col.colClues, m.sols.length > 1);
+        } else if (m.status === 'multiple') {
+          setStatus('<b>Ristikolla on useita ratkaisuja</b> – se ei ole yksikäsitteinen. Alla kaksi eri ratkaisua, molemmat on tarkastettu vihjeitä vasten oikeiksi.' + timeTxt, 'warn');
+          showSolutions(m.sols, col.rowClues, col.colClues, true);
+        } else {
+          setStatus('<b>Ratkaisu löytyi.</b> Tarkastus tehty: kaikkien rivien ja sarakkeiden mustat jaksot täsmäävät vihjeisiin, ja ratkaisu on yksikäsitteinen.' + timeTxt, 'ok');
+          showSolutions(m.sols, col.rowClues, col.colClues, false);
+        }
+      }
+    };
+    worker.onerror = function (err) {
+      const total = stopTimer();
+      setRunning(false);
+      if (worker) { worker.terminate(); worker = null; }
+      setStatus('<b>Ohjelma ei pystynyt ratkaisemaan ristikkoa.</b> Laskennassa tapahtui virhe: ' +
+        (err && err.message ? err.message : 'tuntematon virhe') + '. Aikaa kului ' + fmtMs(total) + '.', 'err');
+    };
+    worker.postMessage({ rows: R, cols: C, rowClues: col.rowClues, colClues: col.colClues });
+  }
+
+  function cancel() {
+    if (!worker) return;
+    worker.terminate();
+    worker = null;
+    const total = stopTimer();
+    setRunning(false);
+    setStatus('Laskenta keskeytetty käyttäjän pyynnöstä. Aikaa kului ' + fmtMs(total) +
+      (lastNodes ? '. Tutkittuja hakuhaaroja: ' + lastNodes.toLocaleString('fi-FI') + '.' : '.'), 'info');
+  }
+
+  /* ---------- tapahtumat ---------- */
+
+  buildBtn.addEventListener('click', function () { buildGrid(true); scheduleSave(); });
+  clearBtn.addEventListener('click', function () {
+    if (!confirm('Tyhjennetäänkö kaikki vihjekentät?')) return;
+    buildGrid(false);
+    statusEl.innerHTML = '';
+    resultsEl.innerHTML = '';
+    timerEl.textContent = '';
+    saveState();
+  });
+  solveBtn.addEventListener('click', solve);
+  cancelBtn.addEventListener('click', cancel);
+  gridWrap.addEventListener('input', scheduleSave);
+  rowsInput.addEventListener('change', scheduleSave);
+  colsInput.addEventListener('change', scheduleSave);
+
+  /* ---------- käynnistys ---------- */
+
+  if (!restoreState()) buildGrid(false);
+})();
+</script>
+</body>
+</html>
